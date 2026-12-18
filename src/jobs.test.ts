@@ -119,3 +119,55 @@ it("drains the started round after stop and starts no new round", async () => {
   await runner.runWindow();
   expect(task).toHaveBeenCalledTimes(1);
 });
+
+
+it("uses an injected clock to prove four rounds and the exact spacing", async () => {
+  const waits: number[] = [];
+  const releases: (() => void)[] = [];
+  const sleep = vi.fn((milliseconds: number) => {
+    waits.push(milliseconds);
+    return new Promise<void>((resolve) => releases.push(resolve));
+  });
+  const task = vi.fn(async () => {});
+  const runner = createJobRunner([task], () => true, { sleep });
+  const window = runner.runWindow();
+
+  // Round one starts synchronously. Each controlled tick admits exactly one
+  // subsequent round, without relying on wall-clock time.
+  await Promise.resolve();
+  expect(task).toHaveBeenCalledTimes(1);
+  expect(waits).toEqual([15000]);
+  releases.shift()!();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(task).toHaveBeenCalledTimes(2);
+  expect(waits).toEqual([15000, 15000]);
+  releases.shift()!();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(task).toHaveBeenCalledTimes(3);
+  releases.shift()!();
+  await window;
+  expect(task).toHaveBeenCalledTimes(4);
+  expect(waits).toEqual([15000, 15000, 15000]);
+});
+
+it("shares one controlled window and lets stop interrupt an injected delay", async () => {
+  let release!: () => void;
+  const sleep = vi.fn(
+    () => new Promise<void>((resolve) => { release = resolve; }),
+  );
+  const task = vi.fn(async () => {});
+  const runner = createJobRunner([task], () => true, { sleep });
+  const first = runner.runWindow();
+  const second = runner.runWindow();
+  expect(second).toBe(first);
+  await Promise.resolve();
+  expect(task).toHaveBeenCalledTimes(1);
+  expect(sleep).toHaveBeenCalledTimes(1);
+  runner.stop();
+  await first;
+  expect(task).toHaveBeenCalledTimes(1);
+  // The injected clock may still be pending; it cannot admit another round.
+  release();
+});

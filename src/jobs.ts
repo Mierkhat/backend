@@ -2,10 +2,20 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 
 /** Each cycle still uses the database leases in the individual services. */
+export interface JobRunnerOptions {
+  /** Injectable delay used between rounds; production defaults to a real timer. */
+  sleep?: (milliseconds: number) => Promise<void>;
+}
+
 export function createJobRunner(
   tasks: (() => Promise<unknown>)[],
   enabled = () => true,
+  options: JobRunnerOptions = {},
 ) {
+  const sleep =
+    options.sleep ??
+    ((milliseconds: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
   let active: Promise<void> | undefined;
   let window: Promise<void> | undefined;
   let stopped = false;
@@ -24,16 +34,18 @@ export function createJobRunner(
     return active;
   }
   function pauseBetweenRounds(): Promise<void> {
-    return new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        wake = undefined;
-        resolve();
-      }, 15000);
-      wake = () => {
-        clearTimeout(timer);
-        wake = undefined;
-        resolve();
-      };
+    let resume!: () => void;
+    const stoppedEarly = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    wake = () => {
+      wake = undefined;
+      resume();
+    };
+    // Race the injected clock against shutdown so stop() never waits for a
+    // pending test clock (or the remainder of the production interval).
+    return Promise.race([sleep(15000), stoppedEarly]).finally(() => {
+      if (wake) wake = undefined;
     });
   }
   function runWindow(): Promise<void> {
