@@ -33,6 +33,7 @@ export type AttemptRow = {
   state: string;
   version: string;
   observation: Observation | null;
+  created_at: Date;
   encrypted?: Buffer;
 };
 const LIFECYCLE_STATES = [

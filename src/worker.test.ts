@@ -41,6 +41,60 @@ it("does not query a provider for an untracked hash", async () => {
   expect(run).not.toHaveBeenCalled();
 });
 
+it("reports admission age and no last attempt for a never-retried hash", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-18T12:05:00.000Z"));
+  try {
+    const { observe } = setup({
+      epoch: "e1",
+      state: "recorded",
+      version: "0",
+      created_at: new Date("2026-12-18T12:00:00.000Z"),
+      observation: null,
+    });
+
+    expect(await observe()).toMatchObject({
+      reconciliation: {
+        firstAdmittedAt: "2026-12-18T12:00:00.000Z",
+        lastAttemptAt: null,
+        ageSinceAdmissionMs: 300_000,
+        ageSinceLastAttemptMs: null,
+      },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("reports age since admission and the most recent persisted observation", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-18T12:10:00.000Z"));
+  try {
+    const { observe } = setup({
+      epoch: "e1",
+      state: "unknown",
+      version: "3",
+      created_at: new Date("2026-12-18T12:00:00.000Z"),
+      observation: {
+        hash,
+        state: "unknown",
+        observedAt: "2026-12-18T12:09:00.000Z",
+      },
+    });
+
+    expect(await observe()).toMatchObject({
+      reconciliation: {
+        firstAdmittedAt: "2026-12-18T12:00:00.000Z",
+        lastAttemptAt: "2026-12-18T12:09:00.000Z",
+        ageSinceAdmissionMs: 600_000,
+        ageSinceLastAttemptMs: 60_000,
+      },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("records an unavailable observation as unknown for the same pending hash", async () => {
   const row = {
     environment: "testnet",
