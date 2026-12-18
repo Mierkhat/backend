@@ -159,6 +159,11 @@ Check one hash without claiming its row or sending anything:
 pnpm inspect:tx <hash> testnet
 ```
 
+The report includes the age since first admission and since the last persisted
+worker observation. The latter is `null` until reconciliation has observed the
+hash; an unavailable provider is reported as `unknown`, not as terminal
+evidence.
+
 Safe recovery: restore the worker, scheduler or RPC endpoint and let the worker
 resume. Restart with the same database, `PAYLOAD_KEY` and registry. Do not mark
 rows `failed` by hand, delete them, or ask anyone to sign a replacement while the

@@ -110,11 +110,28 @@ export async function observeOne(
       /* Unavailability is an observation, never confirmed failure. */
     }
   }
+  const now = Date.now();
+  const lastAttemptAt = row?.observation?.observedAt ?? null;
+  const lastAttemptTimestamp =
+    lastAttemptAt === null ? null : Date.parse(lastAttemptAt);
+  const reconciliation = row
+    ? {
+        firstAdmittedAt: row.created_at.toISOString(),
+        lastAttemptAt,
+        ageSinceAdmissionMs: Math.max(0, now - row.created_at.getTime()),
+        ageSinceLastAttemptMs:
+          lastAttemptTimestamp !== null &&
+          Number.isFinite(lastAttemptTimestamp)
+            ? Math.max(0, now - lastAttemptTimestamp)
+            : null,
+      }
+    : null;
   return {
     environment,
     hash,
     tracked: !!row,
     storedState: row?.state ?? null,
+    reconciliation,
     observed: {
       state: observation.state,
       rawStatus: observation.rawStatus ?? null,
