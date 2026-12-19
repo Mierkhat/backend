@@ -10,7 +10,11 @@ import { SetupService } from "./setup.js";
 import { startupSummary } from "./startup-summary.js";
 import { WatchService } from "./watches.js";
 import { reconcileOne } from "./worker.js";
-import { createJobRunner, registerScheduledJobs } from "./jobs.js";
+import {
+  createJobRunner,
+  logJobCycle,
+  registerScheduledJobs,
+} from "./jobs.js";
 import { closePool, trackPool } from "./close-pool.js";
 import { createShutdown } from "./shutdown.js";
 import { parseStartupConfig } from "./config.js";
@@ -85,11 +89,18 @@ export const app = await createApp({
 let stopping = false;
 export const jobs = createJobRunner(
   [
-    () => reconcileOne(store, providers, bundles),
-    () => setup?.reconcile() ?? Promise.resolve(),
-    () => watches.run(),
+    {
+      name: "reconcile",
+      run: () => reconcileOne(store, providers, bundles),
+    },
+    {
+      name: "setup",
+      run: () => setup?.reconcile() ?? Promise.resolve(),
+    },
+    { name: "watches", run: () => watches.run() },
   ],
   () => !stopping && config.workersEnabled,
+  { report: logJobCycle },
 );
 registerScheduledJobs(app, config.cronSecret, async () => {
   await jobs.runWindow();

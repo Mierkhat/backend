@@ -1,7 +1,15 @@
 import Fastify from "fastify";
 import { afterEach, expect, it, vi } from "vitest";
-import { createJobRunner, registerScheduledJobs } from "./jobs.js";
+import {
+  createJobRunner,
+  registerScheduledJobs,
+  type JobCycleEvent,
+} from "./jobs.js";
 afterEach(() => vi.useRealTimers());
+
+async function flushMicrotasks(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
 
 it("rejects unauthenticated scheduler invocations without running jobs", async () => {
   const app = Fastify(),
@@ -134,17 +142,15 @@ it("uses an injected clock to prove four rounds and the exact spacing", async ()
 
   // Round one starts synchronously. Each controlled tick admits exactly one
   // subsequent round, without relying on wall-clock time.
-  await Promise.resolve();
+  await flushMicrotasks();
   expect(task).toHaveBeenCalledTimes(1);
   expect(waits).toEqual([15000]);
   releases.shift()!();
-  await Promise.resolve();
-  await Promise.resolve();
+  await flushMicrotasks();
   expect(task).toHaveBeenCalledTimes(2);
   expect(waits).toEqual([15000, 15000]);
   releases.shift()!();
-  await Promise.resolve();
-  await Promise.resolve();
+  await flushMicrotasks();
   expect(task).toHaveBeenCalledTimes(3);
   releases.shift()!();
   await window;
@@ -162,7 +168,7 @@ it("shares one controlled window and lets stop interrupt an injected delay", asy
   const first = runner.runWindow();
   const second = runner.runWindow();
   expect(second).toBe(first);
-  await Promise.resolve();
+  await flushMicrotasks();
   expect(task).toHaveBeenCalledTimes(1);
   expect(sleep).toHaveBeenCalledTimes(1);
   runner.stop();
@@ -170,4 +176,111 @@ it("shares one controlled window and lets stop interrupt an injected delay", asy
   expect(task).toHaveBeenCalledTimes(1);
   // The injected clock may still be pending; it cannot admit another round.
   release();
+});
+
+it("logs each task outcome so two concurrent failures remain diagnosable", async () => {
+  const events: JobCycleEvent[] = [];
+  const runner = createJobRunner(
+    [
+      { name: "reconcile", run: async () => "done" },
+      {
+        name: "setup",
+        run: async () => {
+          throw new Error("private first failure token=secret");
+        },
+      },
+      {
+        name: "watches",
+        run: async () => {
+          throw new Error("private second failure token=secret");
+        },
+      },
+    ],
+    () => true,
+    { report: (event) => events.push(event) },
+  );
+
+  await expect(runner.runOnce()).rejects.toThrow("private first failure");
+  expect(events).toEqual([
+    {
+      event: "jobs.cycle",
+      outcome: "failed",
+      tasks: [
+        { name: "reconcile", outcome: "ok" },
+        { name: "setup", outcome: "failed" },
+        { name: "watches", outcome: "failed" },
+      ],
+    },
+  ]);
+  expect(JSON.stringify(events)).not.toContain("private");
+  expect(JSON.stringify(events)).not.toContain("secret");
+});
+
+it("bounds and de-duplicates task names without exposing unsafe text", async () => {
+  const events: JobCycleEvent[] = [];
+  const runner = createJobRunner(
+    [
+      { name: "reconcile", run: async () => {} },
+      {
+        name: "reconcile",
+        run: async () => {
+          throw new Error("failed");
+        },
+      },
+      { name: "invalid name token=secret", run: async () => {} },
+      { name: "a".repeat(100), run: async () => {} },
+    ],
+    () => true,
+    { report: (event) => events.push(event) },
+  );
+
+  await expect(runner.runOnce()).rejects.toThrow("failed");
+  expect(events).toHaveLength(1);
+  expect(events[0]!.tasks).toEqual([
+    { name: "reconcile", outcome: "ok" },
+    { name: "reconcile-2", outcome: "failed" },
+    { name: "task-3", outcome: "ok" },
+    { name: "a".repeat(48), outcome: "ok" },
+  ]);
+  for (const task of events[0]!.tasks) {
+    expect(task.name.length).toBeLessThanOrEqual(48);
+    expect(task.name).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+  }
+  expect(JSON.stringify(events)).not.toContain("secret");
+});
+
+it("reports one bounded outcome cycle for overlapping single-flight runs", async () => {
+  const events: JobCycleEvent[] = [];
+  let release!: () => void;
+  let calls = 0;
+  const runner = createJobRunner(
+    [
+      {
+        name: "reconcile",
+        run: () => {
+          calls++;
+          return new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        },
+      },
+    ],
+    () => true,
+    { report: (event) => events.push(event) },
+  );
+
+  const first = runner.runOnce();
+  const second = runner.runOnce();
+  expect(second).toBe(first);
+  expect(calls).toBe(1);
+  expect(events).toHaveLength(0);
+  release();
+  await Promise.all([first, second]);
+  expect(events).toEqual([
+    {
+      event: "jobs.cycle",
+      outcome: "ok",
+      tasks: [{ name: "reconcile", outcome: "ok" }],
+    },
+  ]);
 });
