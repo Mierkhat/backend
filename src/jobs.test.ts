@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   createJobRunner,
   registerScheduledJobs,
-  type JobCycleEvent,
+  type JobCycleMetric,
 } from "./jobs.js";
 afterEach(() => vi.useRealTimers());
 
@@ -178,95 +178,25 @@ it("shares one controlled window and lets stop interrupt an injected delay", asy
   release();
 });
 
-it("logs each task outcome so two concurrent failures remain diagnosable", async () => {
-  const events: JobCycleEvent[] = [];
-  const runner = createJobRunner(
-    [
-      { name: "reconcile", run: async () => "done" },
-      {
-        name: "setup",
-        run: async () => {
-          throw new Error("private first failure token=secret");
-        },
-      },
-      {
-        name: "watches",
-        run: () => {
-          throw new Error("private second failure token=secret");
-        },
-      },
-    ],
-    () => true,
-    { report: (event) => events.push(event) },
-  );
-
-  await expect(runner.runOnce()).rejects.toThrow("private first failure");
-  expect(events).toEqual([
-    {
-      event: "jobs.cycle",
-      outcome: "failed",
-      tasks: [
-        { name: "reconcile", outcome: "ok" },
-        { name: "setup", outcome: "failed" },
-        { name: "watches", outcome: "failed" },
-      ],
-    },
-  ]);
-  expect(JSON.stringify(events)).not.toContain("private");
-  expect(JSON.stringify(events)).not.toContain("secret");
-});
-
-it("bounds and de-duplicates task names without exposing unsafe text", async () => {
-  const events: JobCycleEvent[] = [];
-  const runner = createJobRunner(
-    [
-      { name: "reconcile", run: async () => {} },
-      {
-        name: "reconcile",
-        run: async () => {
-          throw new Error("failed");
-        },
-      },
-      { name: "invalid name token=secret", run: async () => {} },
-      { name: "a".repeat(100), run: async () => {} },
-    ],
-    () => true,
-    { report: (event) => events.push(event) },
-  );
-
-  await expect(runner.runOnce()).rejects.toThrow("failed");
-  expect(events).toHaveLength(1);
-  expect(events[0]!.tasks).toEqual([
-    { name: "reconcile", outcome: "ok" },
-    { name: "reconcile-2", outcome: "failed" },
-    { name: "task-3", outcome: "ok" },
-    { name: "a".repeat(48), outcome: "ok" },
-  ]);
-  for (const task of events[0]!.tasks) {
-    expect(task.name.length).toBeLessThanOrEqual(48);
-    expect(task.name).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
-  }
-  expect(JSON.stringify(events)).not.toContain("secret");
-});
-
-it("reports one bounded outcome cycle for overlapping single-flight runs", async () => {
-  const events: JobCycleEvent[] = [];
+it("measures cycle duration with a controlled clock and one single-flight result", async () => {
+  const events: JobCycleMetric[] = [];
+  let clock = 1000;
   let release!: () => void;
   let calls = 0;
   const runner = createJobRunner(
     [
-      {
-        name: "reconcile",
-        run: () => {
-          calls++;
-          return new Promise<void>((resolve) => {
-            release = resolve;
-          });
-        },
+      () => {
+        calls += 1;
+        return new Promise<void>((resolve) => {
+          release = () => {
+            clock += 125;
+            resolve();
+          };
+        });
       },
     ],
     () => true,
-    { report: (event) => events.push(event) },
+    { now: () => clock, report: (event) => events.push(event) },
   );
 
   const first = runner.runOnce();
@@ -280,7 +210,108 @@ it("reports one bounded outcome cycle for overlapping single-flight runs", async
     {
       event: "jobs.cycle",
       outcome: "ok",
-      tasks: [{ name: "reconcile", outcome: "ok" }],
+      durationMs: 125,
+      results: { ok: 1, failed: 0 },
     },
   ]);
+  expect(runner.getMetrics()).toEqual({
+    cycles: 1,
+    ok: 1,
+    failed: 0,
+    totalDurationMs: 125,
+    lastDurationMs: 125,
+  });
+});
+
+it("counts mixed per-cycle results with bounded dimensions and no error payload", async () => {
+  const events: JobCycleMetric[] = [];
+  let clock = 500;
+  const runner = createJobRunner(
+    [
+      () => {
+        clock += 40;
+        return Promise.resolve("ok");
+      },
+      () => {
+        clock += 60;
+        throw new Error("private failure token=secret");
+      },
+    ],
+    () => true,
+    { now: () => clock, report: (event) => events.push(event) },
+  );
+
+  await expect(runner.runOnce()).rejects.toThrow("private failure");
+  expect(events).toEqual([
+    {
+      event: "jobs.cycle",
+      outcome: "failed",
+      durationMs: 100,
+      results: { ok: 1, failed: 1 },
+    },
+  ]);
+  expect(Object.keys(events[0]!).sort()).toEqual([
+    "durationMs",
+    "event",
+    "outcome",
+    "results",
+  ]);
+  expect(JSON.stringify(events[0])).not.toContain("private");
+  expect(JSON.stringify(events[0])).not.toContain("secret");
+  expect(runner.getMetrics()).toMatchObject({
+    cycles: 1,
+    ok: 0,
+    failed: 1,
+    totalDurationMs: 100,
+    lastDurationMs: 100,
+  });
+});
+
+it("keeps request headers and payloads out of scheduler cycle metrics", async () => {
+  const events: JobCycleMetric[] = [];
+  let clock = 2000;
+  const runner = createJobRunner(
+    [
+      async () => {
+        clock += 25;
+      },
+    ],
+    () => true,
+    { now: () => clock, report: (event) => events.push(event) },
+  );
+  const app = Fastify();
+  registerScheduledJobs(app, "private-cron-secret", () => runner.runOnce());
+  try {
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/internal/run",
+      headers: {
+        authorization: "Bearer private-cron-secret",
+        "x-private-header": "header-payload-secret",
+        cookie: "session=private-cookie",
+      },
+      payload: { requestBody: "private-body-secret" },
+    });
+    expect(response.statusCode).toBe(200);
+  } finally {
+    await app.close();
+  }
+  expect(events).toEqual([
+    {
+      event: "jobs.cycle",
+      outcome: "ok",
+      durationMs: 25,
+      results: { ok: 1, failed: 0 },
+    },
+  ]);
+  const serialized = JSON.stringify(events[0]);
+  for (const secret of [
+    "authorization",
+    "private-cron-secret",
+    "x-private-header",
+    "header-payload-secret",
+    "private-cookie",
+    "private-body-secret",
+  ])
+    expect(serialized).not.toContain(secret);
 });

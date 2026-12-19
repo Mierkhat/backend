@@ -1,57 +1,36 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 
-export interface NamedJobTask {
-  name: string;
-  run: () => Promise<unknown>;
-}
+export type JobCycleOutcome = "ok" | "failed";
 
-export type JobTask = (() => Promise<unknown>) | NamedJobTask;
-export type JobTaskOutcome = "ok" | "failed";
-
-export interface JobTaskResult {
-  name: string;
-  outcome: JobTaskOutcome;
-}
-
-export interface JobCycleEvent {
+/** Bounded per-cycle metric. It never includes request headers or payloads. */
+export interface JobCycleMetric {
   event: "jobs.cycle";
-  outcome: JobTaskOutcome;
-  tasks: JobTaskResult[];
+  outcome: JobCycleOutcome;
+  durationMs: number;
+  results: { ok: number; failed: number };
+}
+
+export interface JobRunnerMetrics {
+  cycles: number;
+  ok: number;
+  failed: number;
+  totalDurationMs: number;
+  lastDurationMs: number | null;
 }
 
 /** Each cycle still uses the database leases in the individual services. */
 export interface JobRunnerOptions {
   /** Injectable delay used between rounds; production defaults to a real timer. */
   sleep?: (milliseconds: number) => Promise<void>;
-  /** Receives one bounded outcome event per cycle. Defaults to no reporting. */
-  report?: (event: JobCycleEvent) => void;
+  /** Injectable clock for deterministic cycle latency. */
+  now?: () => number;
+  /** Receives bounded cycle metrics. Defaults to no reporting. */
+  report?: (metric: JobCycleMetric) => void;
 }
 
-const MAX_TASK_NAME_LENGTH = 48;
-
-function taskBaseName(task: JobTask, index: number): string {
-  const raw = typeof task === "function" ? task.name : task.name;
-  return typeof raw === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw)
-    ? raw.slice(0, MAX_TASK_NAME_LENGTH)
-    : `task-${index + 1}`;
-}
-
-function boundedTaskNames(tasks: JobTask[]): string[] {
-  const seen = new Map<string, number>();
-  return tasks.map((task, index) => {
-    const base = taskBaseName(task, index);
-    const count = seen.get(base) ?? 0;
-    seen.set(base, count + 1);
-    if (count === 0) return base;
-    const suffix = `-${count + 1}`;
-    return base.slice(0, MAX_TASK_NAME_LENGTH - suffix.length) + suffix;
-  });
-}
-
-/** Logs only bounded task names and outcomes, never error text or request data. */
-export function logJobCycle({ event, outcome, tasks }: JobCycleEvent): void {
-  console.log(JSON.stringify({ event, outcome, tasks }));
+export function logJobCycle(metric: JobCycleMetric): void {
+  console.log(JSON.stringify(metric));
 }
 
 export function createJobRunner(
@@ -63,12 +42,15 @@ export function createJobRunner(
     options.sleep ??
     ((milliseconds: number) =>
       new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
+  const now = options.now ?? Date.now;
   const report = options.report ?? (() => {});
-  const names = boundedTaskNames(tasks);
-  const entries = tasks.map((task, index) => ({
-    name: names[index]!,
-    run: typeof task === "function" ? task : task.run,
-  }));
+  const metrics: JobRunnerMetrics = {
+    cycles: 0,
+    ok: 0,
+    failed: 0,
+    totalDurationMs: 0,
+    lastDurationMs: null,
+  };
   let active: Promise<void> | undefined;
   let window: Promise<void> | undefined;
   let stopped = false;
@@ -78,28 +60,35 @@ export function createJobRunner(
     if (active) return active;
     if (!canStart()) return Promise.resolve();
     active = (async () => {
+      const startedAt = now();
       const results = await Promise.allSettled(
-        entries.map((entry) => {
+        tasks.map((task) => {
           try {
-            return Promise.resolve(entry.run());
+            return Promise.resolve(task());
           } catch (error) {
             return Promise.reject(error);
           }
         }),
       );
-      const tasks = entries.map((entry, index): JobTaskResult => ({
-        name: entry.name,
-        outcome: results[index]?.status === "fulfilled" ? "ok" : "failed",
-      }));
-      const outcome: JobTaskOutcome = tasks.every(
-        (task) => task.outcome === "ok",
-      )
-        ? "ok"
-        : "failed";
+      const elapsed = now() - startedAt;
+      const durationMs =
+        Number.isFinite(elapsed) && elapsed >= 0 ? Math.round(elapsed) : 0;
+      const ok = results.filter((result) => result.status === "fulfilled").length;
+      const failedCount = results.length - ok;
+      const outcome: JobCycleOutcome = failedCount === 0 ? "ok" : "failed";
+      metrics.cycles += 1;
+      metrics[outcome] += 1;
+      metrics.totalDurationMs += durationMs;
+      metrics.lastDurationMs = durationMs;
       try {
-        report({ event: "jobs.cycle", outcome, tasks });
+        report({
+          event: "jobs.cycle",
+          outcome,
+          durationMs,
+          results: { ok, failed: failedCount },
+        });
       } catch {
-        /* Reporting must never hide a task result or failure. */
+        /* Metrics must never hide a task result or failure. */
       }
       const failed = results.find((result) => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
@@ -150,6 +139,7 @@ export function createJobRunner(
     runOnce,
     runWindow,
     stop,
+    getMetrics: (): JobRunnerMetrics => ({ ...metrics }),
     settle: async () => {
       await Promise.allSettled([active, window]);
     },
