@@ -152,6 +152,12 @@ Worker health checks:
    submissions and lookups, so a quiet service drains slowly.
 5. Logs for `providers exhausted: rpc` or `providers exhausted: horizon` from
    API requests. The worker itself records an unreachable provider as `unknown`.
+6. Bounded `reconciliation.attempt` metrics on the `mierkhat:reconciliation`
+   diagnostics channel. `awaiting_receipt`, `pending` and
+   `provider_unavailable` are distinct from confirmed `failed` outcomes, and
+   only confirmed `failed` sets `financialFailure` to `true`. Metrics omit the
+   hash, payload, request headers and provider URL.
+
 
 Check one hash without claiming its row or sending anything:
 
