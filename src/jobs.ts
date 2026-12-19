@@ -79,7 +79,13 @@ export function createJobRunner(
     if (!canStart()) return Promise.resolve();
     active = (async () => {
       const results = await Promise.allSettled(
-        entries.map((entry) => entry.run()),
+        entries.map((entry) => {
+          try {
+            return Promise.resolve(entry.run());
+          } catch (error) {
+            return Promise.reject(error);
+          }
+        }),
       );
       const tasks = entries.map((entry, index): JobTaskResult => ({
         name: entry.name,

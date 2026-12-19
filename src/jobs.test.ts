@@ -191,7 +191,7 @@ it("logs each task outcome so two concurrent failures remain diagnosable", async
       },
       {
         name: "watches",
-        run: async () => {
+        run: () => {
           throw new Error("private second failure token=secret");
         },
       },
