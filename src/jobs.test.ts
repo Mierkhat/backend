@@ -1,7 +1,15 @@
 import Fastify from "fastify";
 import { afterEach, expect, it, vi } from "vitest";
-import { createJobRunner, registerScheduledJobs } from "./jobs.js";
+import {
+  createJobRunner,
+  registerScheduledJobs,
+  type JobCycleMetric,
+} from "./jobs.js";
 afterEach(() => vi.useRealTimers());
+
+async function flushMicrotasks(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
 
 it("rejects unauthenticated scheduler invocations without running jobs", async () => {
   const app = Fastify(),
@@ -134,17 +142,15 @@ it("uses an injected clock to prove four rounds and the exact spacing", async ()
 
   // Round one starts synchronously. Each controlled tick admits exactly one
   // subsequent round, without relying on wall-clock time.
-  await Promise.resolve();
+  await flushMicrotasks();
   expect(task).toHaveBeenCalledTimes(1);
   expect(waits).toEqual([15000]);
   releases.shift()!();
-  await Promise.resolve();
-  await Promise.resolve();
+  await flushMicrotasks();
   expect(task).toHaveBeenCalledTimes(2);
   expect(waits).toEqual([15000, 15000]);
   releases.shift()!();
-  await Promise.resolve();
-  await Promise.resolve();
+  await flushMicrotasks();
   expect(task).toHaveBeenCalledTimes(3);
   releases.shift()!();
   await window;
@@ -162,7 +168,7 @@ it("shares one controlled window and lets stop interrupt an injected delay", asy
   const first = runner.runWindow();
   const second = runner.runWindow();
   expect(second).toBe(first);
-  await Promise.resolve();
+  await flushMicrotasks();
   expect(task).toHaveBeenCalledTimes(1);
   expect(sleep).toHaveBeenCalledTimes(1);
   runner.stop();
@@ -170,4 +176,142 @@ it("shares one controlled window and lets stop interrupt an injected delay", asy
   expect(task).toHaveBeenCalledTimes(1);
   // The injected clock may still be pending; it cannot admit another round.
   release();
+});
+
+it("measures cycle duration with a controlled clock and one single-flight result", async () => {
+  const events: JobCycleMetric[] = [];
+  let clock = 1000;
+  let release!: () => void;
+  let calls = 0;
+  const runner = createJobRunner(
+    [
+      () => {
+        calls += 1;
+        return new Promise<void>((resolve) => {
+          release = () => {
+            clock += 125;
+            resolve();
+          };
+        });
+      },
+    ],
+    () => true,
+    { now: () => clock, report: (event) => events.push(event) },
+  );
+
+  const first = runner.runOnce();
+  const second = runner.runOnce();
+  expect(second).toBe(first);
+  expect(calls).toBe(1);
+  expect(events).toHaveLength(0);
+  release();
+  await Promise.all([first, second]);
+  expect(events).toEqual([
+    {
+      event: "jobs.cycle",
+      outcome: "ok",
+      durationMs: 125,
+      results: { ok: 1, failed: 0 },
+    },
+  ]);
+  expect(runner.getMetrics()).toEqual({
+    cycles: 1,
+    ok: 1,
+    failed: 0,
+    totalDurationMs: 125,
+    lastDurationMs: 125,
+  });
+});
+
+it("counts mixed per-cycle results with bounded dimensions and no error payload", async () => {
+  const events: JobCycleMetric[] = [];
+  let clock = 500;
+  const runner = createJobRunner(
+    [
+      () => {
+        clock += 40;
+        return Promise.resolve("ok");
+      },
+      () => {
+        clock += 60;
+        throw new Error("private failure token=secret");
+      },
+    ],
+    () => true,
+    { now: () => clock, report: (event) => events.push(event) },
+  );
+
+  await expect(runner.runOnce()).rejects.toThrow("private failure");
+  expect(events).toEqual([
+    {
+      event: "jobs.cycle",
+      outcome: "failed",
+      durationMs: 100,
+      results: { ok: 1, failed: 1 },
+    },
+  ]);
+  expect(Object.keys(events[0]!).sort()).toEqual([
+    "durationMs",
+    "event",
+    "outcome",
+    "results",
+  ]);
+  expect(JSON.stringify(events[0])).not.toContain("private");
+  expect(JSON.stringify(events[0])).not.toContain("secret");
+  expect(runner.getMetrics()).toMatchObject({
+    cycles: 1,
+    ok: 0,
+    failed: 1,
+    totalDurationMs: 100,
+    lastDurationMs: 100,
+  });
+});
+
+it("keeps request headers and payloads out of scheduler cycle metrics", async () => {
+  const events: JobCycleMetric[] = [];
+  let clock = 2000;
+  const runner = createJobRunner(
+    [
+      async () => {
+        clock += 25;
+      },
+    ],
+    () => true,
+    { now: () => clock, report: (event) => events.push(event) },
+  );
+  const app = Fastify();
+  registerScheduledJobs(app, "private-cron-secret", () => runner.runOnce());
+  try {
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/internal/run",
+      headers: {
+        authorization: "Bearer private-cron-secret",
+        "x-private-header": "header-payload-secret",
+        cookie: "session=private-cookie",
+      },
+      payload: { requestBody: "private-body-secret" },
+    });
+    expect(response.statusCode).toBe(200);
+  } finally {
+    await app.close();
+  }
+  expect(events).toEqual([
+    {
+      event: "jobs.cycle",
+      outcome: "ok",
+      durationMs: 25,
+      results: { ok: 1, failed: 0 },
+    },
+  ]);
+  const serialized = JSON.stringify(events[0]);
+  for (const secret of [
+    "authorization",
+    "private-cron-secret",
+    "x-private-header",
+    "header-payload-secret",
+    "private-cookie",
+    "private-body-secret",
+  ])
+    expect(serialized).not.toContain(secret);
 });
