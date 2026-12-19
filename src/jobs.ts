@@ -34,7 +34,7 @@ export function logJobCycle(metric: JobCycleMetric): void {
 }
 
 export function createJobRunner(
-  tasks: (() => Promise<unknown>)[],
+  tasks: JobTask[],
   enabled = () => true,
   options: JobRunnerOptions = {},
 ) {

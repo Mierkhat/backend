@@ -89,9 +89,15 @@ export const app = await createApp({
 let stopping = false;
 export const jobs = createJobRunner(
   [
-    () => reconcileOne(store, providers, bundles),
-    () => setup?.reconcile() ?? Promise.resolve(),
-    () => watches.run(),
+    {
+      name: "reconcile",
+      run: () => reconcileOne(store, providers, bundles),
+    },
+    {
+      name: "setup",
+      run: () => setup?.reconcile() ?? Promise.resolve(),
+    },
+    { name: "watches", run: () => watches.run() },
   ],
   () => !stopping && config.workersEnabled,
   { report: logJobCycle },
