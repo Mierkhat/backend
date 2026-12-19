@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import diagnostics from "node:diagnostics_channel";
 import {
   decodeEnvelope,
   decodeReceipt,
@@ -9,12 +10,81 @@ import {
 } from "@mierkhat/sdk";
 import type { Store } from "./store.js";
 import type { Providers } from "./providers.js";
+
+export type ReconciliationOutcome =
+  | "succeeded"
+  | "failed"
+  | "pending"
+  | "awaiting_receipt"
+  | "unknown"
+  | "provider_unavailable";
+
+/** Bounded reconciliation metric. No hash, payload, header or provider URL. */
+export interface ReconciliationEvent {
+  event: "reconciliation.attempt";
+  outcome: ReconciliationOutcome;
+  /** True only for a confirmed on-chain failure, never a delayed lookup. */
+  financialFailure: boolean;
+  durationMs: number;
+  environment?: Environment;
+  epoch?: string;
+}
+
+export interface ReconcileOptions {
+  onEvent?: (event: ReconciliationEvent) => void;
+}
+
+export const reconciliationDiagnosticsChannel = diagnostics.channel(
+  "mierkhat:reconciliation",
+);
+
+function classifyObservation(observation: Observation): ReconciliationOutcome {
+  if (observation.state === "failed") return "failed";
+  if (observation.state === "succeeded") return "succeeded";
+  if (
+    observation.rawStatus === "SUCCESS_AWAITING_RECEIPT" ||
+    observation.provenance === "confirmed-without-receipt"
+  )
+    return "awaiting_receipt";
+  if (observation.state === "pending") return "pending";
+  return "unknown";
+}
+
+function boundedEpoch(epoch: unknown): string | undefined {
+  return typeof epoch === "string" && /^[A-Za-z0-9._-]{1,80}$/.test(epoch)
+    ? epoch
+    : undefined;
+}
+
+function reportReconciliation(
+  options: ReconcileOptions,
+  event: ReconciliationEvent,
+): void {
+  try {
+    options.onEvent?.(event);
+  } catch {
+    /* Metrics must never disrupt reconciliation. */
+  }
+  try {
+    if (reconciliationDiagnosticsChannel.hasSubscribers)
+      reconciliationDiagnosticsChannel.publish(event);
+  } catch {
+    /* Metrics must never disrupt reconciliation. */
+  }
+}
+
 export async function reconcileOne(
   store: Store,
   providers: Providers,
   bundles: DeploymentBundle[],
-  workerId = randomUUID(),
+  workerIdOrOptions: string | ReconcileOptions = randomUUID(),
+  options: ReconcileOptions = {},
 ): Promise<boolean> {
+  const workerId =
+    typeof workerIdOrOptions === "string" ? workerIdOrOptions : randomUUID();
+  const reconcileOptions =
+    typeof workerIdOrOptions === "string" ? options : workerIdOrOptions;
+  const startedAt = Date.now();
   const row = await store.claim(workerId);
   if (!row) return false;
   let renewing = false;
@@ -36,6 +106,7 @@ export async function reconcileOne(
     hash: row.tx_hash,
     observedAt: new Date().toISOString(),
   };
+  let lookupFailed = false;
   try {
     if (bundle)
       observation = await providers.run(row.environment, async (server) => {
@@ -75,9 +146,21 @@ export async function reconcileOne(
       });
   } catch {
     /* Unavailability is an observation, never confirmed failure. */
+    lookupFailed = true;
   }
   clearInterval(heartbeat);
   await store.update(row, observation, workerId);
+  const outcome = lookupFailed
+    ? "provider_unavailable"
+    : classifyObservation(observation);
+  reportReconciliation(reconcileOptions, {
+    event: "reconciliation.attempt",
+    outcome,
+    financialFailure: outcome === "failed",
+    durationMs: Math.max(0, Date.now() - startedAt),
+    environment: row.environment,
+    epoch: boundedEpoch(row.epoch),
+  });
   return true;
 }
 
@@ -114,18 +197,26 @@ export async function observeOne(
   const lastAttemptAt = row?.observation?.observedAt ?? null;
   const lastAttemptTimestamp =
     lastAttemptAt === null ? null : Date.parse(lastAttemptAt);
-  const reconciliation = row
-    ? {
-        firstAdmittedAt: row.created_at.toISOString(),
-        lastAttemptAt,
-        ageSinceAdmissionMs: Math.max(0, now - row.created_at.getTime()),
-        ageSinceLastAttemptMs:
-          lastAttemptTimestamp !== null &&
-          Number.isFinite(lastAttemptTimestamp)
-            ? Math.max(0, now - lastAttemptTimestamp)
-            : null,
-      }
-    : null;
+  const admittedAt =
+    row?.created_at instanceof Date
+      ? row.created_at
+      : row?.created_at
+        ? new Date(row.created_at)
+        : undefined;
+  const createdAtMs = admittedAt?.getTime();
+  const reconciliation =
+    row && admittedAt && createdAtMs !== undefined && Number.isFinite(createdAtMs)
+      ? {
+          firstAdmittedAt: admittedAt!.toISOString(),
+          lastAttemptAt,
+          ageSinceAdmissionMs: Math.max(0, now - createdAtMs),
+          ageSinceLastAttemptMs:
+            lastAttemptTimestamp !== null &&
+            Number.isFinite(lastAttemptTimestamp)
+              ? Math.max(0, now - lastAttemptTimestamp)
+              : null,
+        }
+      : null;
   return {
     environment,
     hash,
